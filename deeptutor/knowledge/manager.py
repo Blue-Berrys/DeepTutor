@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import urlparse
 import uuid
 
+from deeptutor.knowledge.indexing_run import task_was_interrupted
 from deeptutor.knowledge.kb_types import (
     IMA_KB_TYPE,
     LIGHTRAG_SERVER_KB_TYPE,
@@ -1534,6 +1535,17 @@ class KnowledgeBaseManager:
             # See issue #418.
             status = "ready"
             progress = None
+        elif live_status and dir_exists and task_was_interrupted(kb_dir, progress):
+            message = "Indexing was interrupted. Retry the operation to continue."
+            status = "error"
+            progress = {
+                **progress,
+                "stage": "error",
+                "message": message,
+                "error": message,
+                "error_code": "knowledge_task_interrupted",
+                "retryable": True,
+            }
         elif not status and dir_exists:
             rag_storage_dir = kb_dir / "rag_storage"
             if has_ready_provider:

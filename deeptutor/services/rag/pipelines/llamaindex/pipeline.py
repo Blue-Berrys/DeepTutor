@@ -374,6 +374,17 @@ class LlamaIndexPipeline:
             previous_run=run.previous_run if run is not None else None,
             source_records=source_records,
         )
+        if kwargs.get("require_resume") and (
+            storage_dir is None
+            or not await asyncio.to_thread(
+                storage.has_resumable_checkpoint, storage_dir, source_records
+            )
+        ):
+            # Nobody asked for a full rebuild, so do not start paying for one.
+            raise ValueError(
+                "The interrupted index build cannot be resumed; reindex required. "
+                "Re-indexing may embed every document again."
+            )
         resumed = storage_dir is not None
         if storage_dir is None:
             storage_dir = resolve_storage_dir_for_rebuild(kb_dir, signature, publication_guard=True)

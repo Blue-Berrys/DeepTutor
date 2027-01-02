@@ -556,7 +556,10 @@ class DocumentAdder:
             }
             and not versions
         )
-        if not has_provider_index and not allows_bootstrap:
+        self.resumes_first_build = not has_provider_index and self._first_build_interrupted(
+            versions
+        )
+        if not has_provider_index and not allows_bootstrap and not self.resumes_first_build:
             if versions:
                 summary = provider_failure_summary(self.kb_dir, self.rag_provider)
                 raise ValueError(
@@ -587,6 +590,39 @@ class DocumentAdder:
 
     def _provider_from_binding(self) -> str:
         return resolve_bound_provider(self.base_dir, self.kb_name)
+
+    def _first_build_interrupted(self, versions: list[dict[str, Any]]) -> bool:
+        """Whether adding files may first finish an interrupted initial build.
+
+        Only when the interrupted candidate is the sole version, the user did
+        not cancel it, and it was not already an automatic recovery: scheduled
+        source syncs must not keep spending on a build that keeps failing. The
+        pipeline validates the checkpoint itself before embedding anything.
+        """
+        if self.rag_provider != DEFAULT_PROVIDER:
+            return False
+        from deeptutor.knowledge.indexing_run import visible_run
+
+        try:
+            run = visible_run(self.kb_dir)
+        except OSError:
+            return False
+        if (
+            not run
+            or run.get("provider") != DEFAULT_PROVIDER
+            or run.get("action") != "rebuild"
+            or run.get("state") not in {"failed", "interrupted"}
+            or run.get("cancel_requested")
+            or run.get("auto_recovery")
+            or run.get("usable_version")
+            or not run.get("candidate_storage")
+        ):
+            return False
+        candidate = Path(run["candidate_storage"]).resolve()
+        return all(
+            entry.get("storage_path") and Path(str(entry["storage_path"])).resolve() == candidate
+            for entry in versions
+        )
 
     def _get_file_hash(self, file_path: Path) -> str:
         return content_hash(file_path)
@@ -679,6 +715,8 @@ class DocumentAdder:
 
         if self.rag_provider == LIGHTRAG_PROVIDER:
             return await self._process_lightrag_batch(new_files)
+        if self.resumes_first_build:
+            return await self._resume_first_build(new_files)
         # LlamaIndex publishes a full snapshot on every add_documents call.
         # One call for the whole staged list keeps folder sync at one version
         # instead of one version per file (#2173). A single file stays on the
@@ -687,6 +725,75 @@ class DocumentAdder:
         if self.rag_provider == DEFAULT_PROVIDER and len(new_files) > 1:
             return await self._process_llamaindex_batch(new_files)
         return await self._process_provider_files_one_by_one(new_files)
+
+    async def _resume_first_build(self, new_files: List[Path]) -> DocumentIndexResult:
+        """Finish the interrupted first build, including ``new_files``.
+
+        The result covers every document in the published index, not only the
+        new ones: none of them had a recorded hash before this run.
+        """
+        from deeptutor.knowledge.progress_tracker import ProgressStage
+
+        files = await asyncio.to_thread(
+            FileTypeRouter.collect_supported_files, self.raw_dir, recursive=True
+        )
+        by_path = {str(Path(path).resolve()): Path(path) for path in files}
+        confirmed: dict[str, Path] = {}
+
+        def on_indexed(paths: list[str]) -> None:
+            for raw in paths:
+                key = str(Path(raw).resolve())
+                if key in by_path:
+                    confirmed[key] = by_path[key]
+
+        def on_progress(current: int, total: int) -> None:
+            if self.progress_tracker is not None:
+                self.progress_tracker.update(
+                    ProgressStage.PROCESSING_DOCUMENTS,
+                    message_key="Embedding batches: {{current}}/{{total}}",
+                    message_params={"current": current, "total": total},
+                    current=current,
+                    total=total,
+                )
+
+        logger.info("Resuming the interrupted first index build of '%s'", self.kb_name)
+        if self.progress_tracker is not None:
+            self.progress_tracker.update(
+                ProgressStage.PROCESSING_FILE,
+                message_key="Queued {{count}} files for indexing.",
+                message_params={"count": len(files)},
+                current=0,
+                total=len(files),
+            )
+        identities = await asyncio.to_thread(_snapshot_file_identities, list(by_path.values()))
+        service = RAGService(kb_base_dir=str(self.base_dir), provider=self.rag_provider)
+        try:
+            success = await service.initialize(
+                self.kb_name,
+                [str(path) for path in files],
+                indexed_file_callback=on_indexed,
+                progress_callback=on_progress,
+                task_id=self.progress_tracker.task_id if self.progress_tracker is not None else "",
+                require_resume=True,
+            )
+        except PermissionError as exc:
+            raise DataVolumePermissionError(
+                format_data_volume_permission_error(self.kb_dir, cause=exc)
+            ) from exc
+        if not success:
+            raise RuntimeError("No valid documents were found while resuming the index build.")
+
+        failures = [
+            DocumentIndexFailure(path, "Provider skipped this file.")
+            for path in new_files
+            if str(path.resolve()) not in confirmed
+        ]
+        recorded, record_failures = await asyncio.to_thread(
+            self._record_successful_hashes,
+            list(confirmed.values()),
+            expected_identities=identities,
+        )
+        return DocumentIndexResult(recorded, failures + record_failures)
 
     async def _process_llamaindex_batch(self, new_files: List[Path]) -> DocumentIndexResult:
         """Index every staged file in one LlamaIndex publish."""

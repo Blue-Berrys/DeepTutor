@@ -90,6 +90,7 @@ class RAGService:
             task_id=task_id,
             action="upload" if method == "add_documents" else "rebuild",
             provider=provider,
+            auto_recovery=bool(kwargs.get("require_resume")),
         ) as run:
             receipt_callback = kwargs.get("indexed_file_callback")
 

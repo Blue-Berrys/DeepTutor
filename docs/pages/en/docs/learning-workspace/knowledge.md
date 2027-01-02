@@ -80,6 +80,7 @@ The same operations are on the CLI. See the [command reference](/docs/developers
 - Configure an embedding provider in **Settings → Embedding models** before building serious KBs.
 - If you change embedding models, re-index rather than mixing vector spaces; a native LightRAG index records its embedding and refuses queries until you restore or rebuild.
 - Use **Indexing recovery details** after interruption: retries reuse validated parsing and compatible LlamaIndex embedding checkpoints; uncheckpointed work restarts. Cancellation waits for a safe boundary.
+- If the first LlamaIndex build was interrupted, adding or syncing files resumes it once from its checkpoint and includes the new files. If you cancelled the build, a checkpointed file changed, or the resumed build fails, choose **Re-index** instead; that may embed every document again.
 - Keep a small test KB for Partner/channel smoke tests.
 - For Docker, persist the whole `data/` tree so KB versions survive container restarts.
 

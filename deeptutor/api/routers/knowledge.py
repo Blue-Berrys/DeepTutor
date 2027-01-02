@@ -1947,8 +1947,10 @@ async def run_upload_processing_task(
 
             if index_result.has_failures:
                 failure_summary = index_result.failure_summary()
+                # Resuming an interrupted build also indexes earlier documents.
+                attempted = index_result.processed_count + index_result.failed_count
                 error_msg = (
-                    f"Indexed {index_result.processed_count}/{len(staged_files)} file(s); "
+                    f"Indexed {index_result.processed_count}/{attempted} file(s); "
                     f"{index_result.failed_count} failed: {failure_summary}"
                 )
                 _task_log(task_id, error_msg, level="error")
@@ -1963,7 +1965,7 @@ async def run_upload_processing_task(
                     message_key="Processing failed: {{error}}",
                     message_params={"error": error_msg},
                     current=index_result.processed_count,
-                    total=len(staged_files),
+                    total=attempted,
                     error=error_msg,
                     indexed_count=index_result.processed_count,
                     index_changed=index_result.processed_count > 0,
@@ -1987,7 +1989,7 @@ async def run_upload_processing_task(
                 ProgressStage.PROCESSING_DOCUMENTS,
                 message_key="Saving metadata...",
                 current=index_result.processed_count,
-                total=len(staged_files),
+                total=index_result.processed_count,
             )
             await asyncio.to_thread(adder.update_metadata, index_result.processed_count)
 
@@ -5477,12 +5479,18 @@ async def retry_knowledge_base(
 ) -> dict[str, Any]:
     """Retry a failed KB initialization/indexing run from its stored raw files."""
     try:
-        manager, resolved_name, _ = _writable_kb(kb_name)
+        from deeptutor.knowledge.indexing_run import task_was_interrupted
+
+        manager, resolved_name, kb_base_dir = _writable_kb(kb_name)
         kb_entry = _load_kb_entry_or_404(manager, resolved_name)
         status = str(kb_entry.get("status") or "").lower()
         progress = kb_entry.get("progress") if isinstance(kb_entry.get("progress"), dict) else {}
         progress_stage = str(progress.get("stage") or "").lower()
-        if status != "error" and progress_stage != "error":
+        # A killed worker leaves a live status behind; its journal knows better.
+        interrupted = status in {"processing", "initializing"} and task_was_interrupted(
+            kb_base_dir / resolved_name, progress
+        )
+        if status != "error" and progress_stage != "error" and not interrupted:
             raise HTTPException(
                 status_code=409,
                 detail=(

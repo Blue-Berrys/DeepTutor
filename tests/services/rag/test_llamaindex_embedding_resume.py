@@ -374,6 +374,19 @@ def test_resume_requires_exact_source_hashes_and_checkpoint(
     )
     (candidate / "meta.json").unlink()
 
+    # New sources join the remaining work; a checkpointed one may not vanish.
+    (raw / "new.txt").write_text("added later", encoding="utf-8")
+    for names, expected in ((["book.txt", "new.txt"], candidate), (["new.txt"], None)):
+        assert (
+            storage.resolve_resumable_rebuild_dir(
+                kb_dir,
+                _signature(),
+                previous_run=previous,
+                source_records=_records(kb_dir, names),
+            )
+            == expected
+        )
+
     source.write_text("changed source", encoding="utf-8")
     changed_records = _records(kb_dir, ["book.txt"])
     assert (

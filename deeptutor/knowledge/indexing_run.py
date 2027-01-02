@@ -156,6 +156,21 @@ def visible_run(kb_dir: Path) -> dict[str, Any] | None:
     }
 
 
+def task_was_interrupted(kb_dir: Path, progress: Any) -> bool:
+    """Whether the task behind a live KB status died without reporting it.
+
+    The task ID must match: a newly queued task has no journal of its own yet.
+    """
+    task_id = progress.get("task_id") if isinstance(progress, dict) else None
+    if not task_id:
+        return False
+    try:
+        run = visible_run(kb_dir)
+    except OSError:
+        return False
+    return bool(run and run.get("task_id") == task_id and run.get("state") == "interrupted")
+
+
 class IndexingRun:
     def __init__(
         self,
@@ -166,6 +181,7 @@ class IndexingRun:
         action: str = "rebuild",
         provider: str = "",
         reporter=None,
+        auto_recovery: bool = False,
     ):
         self.kb_dir = Path(kb_dir)
         self.path = self.kb_dir / ".indexing-run.json"
@@ -174,6 +190,7 @@ class IndexingRun:
         self.provider = provider
         self.sources = sources
         self.reporter = reporter
+        self.auto_recovery = auto_recovery
         self._mutex = threading.RLock()
         self.active = False
         self.data: dict[str, Any] = {}
@@ -212,6 +229,7 @@ class IndexingRun:
                 "schema": 1,
                 "task_id": self.task_id,
                 "action": self.action,
+                "auto_recovery": self.auto_recovery,
                 "provider": self.provider,
                 "pid": os.getpid(),
                 "process_started_at": psutil.Process().create_time()

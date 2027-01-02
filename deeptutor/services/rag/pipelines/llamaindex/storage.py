@@ -159,7 +159,12 @@ def resolve_resumable_rebuild_dir(
     previous_run: dict[str, Any] | None,
     source_records: dict[str, EmbeddingSourceRecord],
 ) -> Path | None:
-    """Return an interrupted candidate only when every source still matches."""
+    """Return an interrupted candidate when every checkpointed source still matches.
+
+    Sources added since the checkpoint are allowed: they are simply embedded
+    with the remaining work. A missing or changed source rejects the candidate,
+    whose index could otherwise keep nodes of a document that no longer exists.
+    """
     if not previous_run or previous_run.get("provider") != "llamaindex":
         return None
     if previous_run.get("action") != "rebuild" or previous_run.get("state") not in {
@@ -199,14 +204,22 @@ def resolve_resumable_rebuild_dir(
         return None
     if not _checkpoint_params_match(payload):
         return None
-    sources = payload["sources"]
-    if set(sources) != set(source_records):
-        return None
-    for key, record in source_records.items():
-        row = sources.get(key)
-        if not isinstance(row, dict) or row.get("source_hash") != record.source_hash:
+    for key, row in payload["sources"].items():
+        record = source_records.get(key)
+        if (
+            record is None
+            or not isinstance(row, dict)
+            or row.get("source_hash") != record.source_hash
+        ):
             return None
     return candidate
+
+
+def has_resumable_checkpoint(
+    storage_dir: Path, source_records: dict[str, EmbeddingSourceRecord]
+) -> bool:
+    """Whether the candidate's completed embeddings load and can be reused."""
+    return _resume_candidate(storage_dir, source_records) is not None
 
 
 def resolve_add_storage_plan(kb_dir: Path, signature: EmbeddingSignature | None) -> AddStoragePlan:
@@ -249,11 +262,14 @@ def _resume_candidate(
         return None
     if not _checkpoint_params_match(payload):
         return None
-    if set(payload["sources"]) != set(source_records):
-        return None
     completed_keys: set[str] = set()
     for key, row in payload["sources"].items():
-        if not isinstance(row, dict) or row.get("source_hash") != source_records[key].source_hash:
+        record = source_records.get(key)
+        if (
+            record is None
+            or not isinstance(row, dict)
+            or row.get("source_hash") != record.source_hash
+        ):
             return None
         if row.get("completed") is True:
             completed_keys.add(key)

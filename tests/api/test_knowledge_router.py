@@ -2905,6 +2905,39 @@ def test_retry_error_status_queues_reindex(monkeypatch, tmp_path: Path) -> None:
     assert manager.config["knowledge_bases"]["failed-kb"]["status"] == "initializing"
 
 
+@pytest.mark.parametrize("task_id, expected", [("dead", 200), ("queued", 409)])
+def test_retry_accepts_live_status_only_when_its_own_task_died(
+    monkeypatch, tmp_path: Path, task_id: str, expected: int
+) -> None:
+    from deeptutor.knowledge.indexing_run import IndexingRun, load_run
+
+    manager = _FakeKBManager(tmp_path / "knowledge_bases")
+    manager.config["knowledge_bases"]["kb"] = {
+        "path": "kb",
+        "status": "processing",
+        "progress": {"stage": "processing_documents", "task_id": task_id},
+    }
+    kb_dir = manager.base_dir / "kb"
+    kb_dir.mkdir(parents=True)
+    with IndexingRun(kb_dir, [], task_id="dead", provider="llamaindex") as run:
+        run.finish("failed")
+    journal = load_run(kb_dir)
+    journal.update(state="running", process_started_at=-1)
+    (kb_dir / ".indexing-run.json").write_text(json.dumps(journal), encoding="utf-8")
+
+    async def _reindex(*_args, **_kwargs):
+        return {"noop": False}
+
+    monkeypatch.setattr(knowledge_router_module, "get_kb_manager", lambda: manager)
+    monkeypatch.setattr(knowledge_router_module, "_kb_base_dir", manager.base_dir)
+    monkeypatch.setattr(knowledge_router_module, "reindex_knowledge_base", _reindex)
+
+    with TestClient(_build_app()) as client:
+        response = client.post("/api/knowledge-bases/kb/retry")
+
+    assert response.status_code == expected
+
+
 def test_retry_rejects_non_error_kb(monkeypatch, tmp_path: Path) -> None:
     manager = _FakeKBManager(tmp_path / "knowledge_bases")
     manager.config["knowledge_bases"]["ready-kb"] = {
